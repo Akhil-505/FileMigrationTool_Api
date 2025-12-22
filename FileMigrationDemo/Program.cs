@@ -3,19 +3,19 @@ using System;
 using System.IO;                   
 using System.Net.Http.Json;        
 using System.Text.Json;             
-using System.Threading.Tasks;       
+using System.Threading.Tasks;
 
 // Holds all configurable application settings loaded from appsettings.json
 class AppSettings
 {
-    public string SourcePath { get; set; } = "";              
-    public string DestinationPath { get; set; } = "";        
-    //public int DiscardLength { get; set; } = 0;               
-    public string UserHomeFolderName { get; set; } = "Home"; 
-    public string UserApiBaseUrl { get; set; } = "";          
-    public string UserApiEndpoint { get; set; } = "";
+    public string SourcePath { get; set; } = "";        // Home path
+    public string RProfilesPath { get; set; } = "";     // RProfiles path
+    public string DestinationPath { get; set; } = "";   // Folder_Redirects
 
-    public int MaxRetries { get; set; } = 0;
+    public string UserHomeFolderName { get; set; } = "Home";
+    public string UserApiBaseUrl { get; set; } = "";
+    public string UserApiEndpoint { get; set; } = "";
+    public int MaxRetries { get; set; } = 3;
 }
 
 // Represents a User returned from the User Web API
@@ -68,6 +68,7 @@ class Program
             string endpoint = settings.UserApiEndpoint.Replace("{key}", key);  
             string url = $"{settings.UserApiBaseUrl}{endpoint}";               
 
+
             using var client = new HttpClient();                               
             var response = await client.GetAsync(url);                         
 
@@ -78,7 +79,7 @@ class Program
                 return null;
             }
 
-            return await response.Content.ReadFromJsonAsync<User>();            
+            return await response.Content.ReadFromJsonAsync<User>();          
         }
         catch (Exception ex)
         {
@@ -90,76 +91,97 @@ class Program
     // Application entry point with async support
     static async Task Main(string[] args)
     {
-        ConfigureLogging();                                   // Initialize logging
+        ConfigureLogging();
         Log.Information("---Migration Started---");
 
-        var settings = LoadSettings("appsettings.json");      // Load configuration
+        var settings = LoadSettings("appsettings.json");
         if (settings == null)
         {
             Log.Fatal("Unable to load appsettings.json. Application exiting.");
             return;
         }
+        Directory.CreateDirectory(settings.DestinationPath);
+        var homeDirectories = Directory.GetDirectories(settings.SourcePath);
+        Log.Information("Found {Count} folders in Home.", homeDirectories.Length);
 
-        Log.Information("SourcePath: {Source}", settings.SourcePath);
-        Log.Information("DestinationPath: {Destination}", settings.DestinationPath);
-
-        if (!Directory.Exists(settings.SourcePath))          
+        foreach (var homeDir in homeDirectories)
         {
-            Log.Fatal("Source path does not exist. Exiting.");
-            return;
-        }
+            var folderName = Path.GetFileName(homeDir);
+            if (string.IsNullOrEmpty(folderName))
+                continue;
 
-        Directory.CreateDirectory(settings.DestinationPath);  
-
-        var sourceDirectories = Directory.GetDirectories(settings.SourcePath); 
-        Log.Information($"Found {sourceDirectories.Length} folders in source.");
-
-        foreach (var dir in sourceDirectories)                
-        {
-            var folderName = Path.GetFileName(dir);
-            if (string.IsNullOrEmpty(folderName)) continue;
-
-            //string key = TrimKey(folderName, settings.DiscardLength); 
             string key = folderName;
-            Log.Information($"Processing source folder: {folderName} -> key: {key}");
+            Log.Information("Processing Home folder: {Folder} -> key {Key}", folderName, key);
 
-            User? user = await GetUserFromApiAsync(key, settings);    // Fetch user from Web API
-
-            if (user == null)                                       
+            // Fetch user from API
+            User? user = await GetUserFromApiAsync(key, settings);
+            if (user == null)
             {
                 Log.Warning("No user found for key {Key}. Skipping.", key);
                 continue;
             }
 
-            string email = user.Email;                               
-            string destUserFolderName = GetLocalPartOfEmail(email);  
-
+            string destUserFolderName = GetLocalPartOfEmail(user.Email);
             if (string.IsNullOrEmpty(destUserFolderName))
             {
-                Log.Warning($"Invalid email '{email}' for user '{key}'. Skipping.");
+                Log.Warning("Invalid email {Email}. Skipping.", user.Email);
                 continue;
             }
 
-            string destUserFolderPath =
-                Path.Combine(settings.DestinationPath, destUserFolderName); 
+            // Destination user root
+            string destUserRoot =
+                Path.Combine(settings.DestinationPath, destUserFolderName);
+
+            //Migrate HOME → Destination\User\Home
+            
             string destHomePath =
-                Path.Combine(destUserFolderPath, settings.UserHomeFolderName); 
+                Path.Combine(destUserRoot, settings.UserHomeFolderName);
 
             RetryHelper.Execute(
-               () => Directory.CreateDirectory(destHomePath),               // Create destination directory
-               $"CreateDirectory:{destHomePath}",settings.MaxRetries
-           );
-
-            RetryHelper.Execute(
-                () => CopyDirectory(dir, destHomePath),                    // Copy user data
-                $"CopyDirectory:{dir}",settings.MaxRetries
+                () => Directory.CreateDirectory(destHomePath),
+                $"CreateDirectory:{destHomePath}",
+                settings.MaxRetries
             );
-            Console.WriteLine("");
+
+            RetryHelper.Execute(
+                () => CopyDirectory(homeDir, destHomePath),
+                $"CopyDirectory:Home:{homeDir}",
+                settings.MaxRetries
+            );
+
+            
+            // Migrate RProfiles → Destination\User (if exists)
+            
+            string rProfileFolderName = $"{folderName}.V2";
+            string rProfileSourcePath =
+                Path.Combine(settings.RProfilesPath, rProfileFolderName);
+
+            if (Directory.Exists(rProfileSourcePath))
+            {
+                RetryHelper.Execute(
+                    () => Directory.CreateDirectory(destUserRoot),
+                    $"CreateDirectory:{destUserRoot}",
+                    settings.MaxRetries
+                );
+
+                RetryHelper.Execute(
+                    () => CopyDirectory(rProfileSourcePath, destUserRoot),
+                    $"CopyDirectory:RProfiles:{rProfileSourcePath}",
+                    settings.MaxRetries
+                );
+            }
+            else
+            {
+                Log.Information("RProfiles not found for user {User}. Skipping RProfiles migration.",
+                                destUserFolderName);
+            }
         }
 
+
         Log.Information("Migration completed successfully.");
-        Log.CloseAndFlush();                                               
+        Log.CloseAndFlush();
     }
+
 
     // Configures Serilog
     static void ConfigureLogging()
